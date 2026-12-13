@@ -1,18 +1,4 @@
-/**
- * Unit tests for the same-user filter on `list_clients` over the IPC identity
- * chain.
- *
- * Regression test for the gap where the same-user filter on `GET /v1/clients`
- * (which reads `headers["x-cadet-actor-principal-id"]`) silently returned an
- * empty list over IPC because the IPC adapter did not inject the synthetic
- * actor-principal header that the HTTP adapter populates from the verified
- * `AuthContext`.
- *
- * The IPC transport's identity injection is `injectLocalActorHeader`; these
- * tests compose it with the `list_clients` handler the same way the dispatch
- * path does — sanitizer first, handler second — and assert the same-user
- * filter sees the synthetic header.
- */
+/** Same-user filtering through the IPC identity adapter and client list route. */
 
 import {
   afterAll,
@@ -37,7 +23,7 @@ let fakeLocalPrincipalId: string | undefined = "guardian-local";
 // isHttpAuthDisabled reads the env at call time — drive it through the real
 // config module instead of a mock.
 mock.module("../runtime/local-actor-identity.js", () => ({
-  findLocalGuardianPrincipalIdFromStore: () => fakeLocalPrincipalId,
+  findLocalGuardianPrincipalId: async () => fakeLocalPrincipalId,
 }));
 
 // ── Real imports (after mocks) ───────────────────────
@@ -78,12 +64,11 @@ function clearHub(): void {
 }
 
 /**
- * The dispatch path's composition under test: sanitize IPC params (which
- * injects the synthetic actor-principal header), then run the handler.
+ * Compose the IPC adapter with the route as the daemon dispatch does.
  */
-function listClients() {
-  const args = injectLocalActorHeader({ headers: {} });
-  const result = routeFor("list_clients").handler({
+async function listClients(headers: Record<string, string> = {}) {
+  const args = injectLocalActorHeader({ headers });
+  const result = await routeFor("list_clients").handler({
     ...args,
     queryParams: {},
   });
@@ -107,7 +92,7 @@ afterAll(() => {
 // ── Tests ─────────────────────────────
 
 describe("assistant clients list over IPC — same-user filter", () => {
-  test("returns same-user clients in non-dev-bypass mode", () => {
+  test("returns same-user clients in non-dev-bypass mode", async () => {
     registerClient({
       clientId: "client-self-1",
       actorPrincipalId: "guardian-local",
@@ -121,23 +106,23 @@ describe("assistant clients list over IPC — same-user filter", () => {
       actorPrincipalId: "other-user",
     });
 
-    const parsed = clientListSchema.parse(listClients());
+    const parsed = clientListSchema.parse(await listClients());
     const ids = parsed.clients.map((c) => c.clientId).sort();
     expect(ids).toEqual(["client-self-1", "client-self-2"]);
   });
 
-  test("returns empty when no local guardian principal is bound (fail-closed)", () => {
+  test("returns empty when no local guardian principal is bound (fail-closed)", async () => {
     fakeLocalPrincipalId = undefined;
     registerClient({
       clientId: "client-self",
       actorPrincipalId: "guardian-local",
     });
 
-    const parsed = clientListSchema.parse(listClients());
+    const parsed = clientListSchema.parse(await listClients());
     expect(parsed.clients).toEqual([]);
   });
 
-  test("dev-bypass mode returns all clients regardless of principal", () => {
+  test("auth-disabled mode still scopes direct IPC to the local guardian", async () => {
     process.env.DISABLE_HTTP_AUTH = "true";
     registerClient({
       clientId: "client-self",
@@ -148,21 +133,23 @@ describe("assistant clients list over IPC — same-user filter", () => {
       actorPrincipalId: "other-user",
     });
 
-    const parsed = clientListSchema.parse(listClients());
+    const parsed = clientListSchema.parse(await listClients());
     const ids = parsed.clients.map((c) => c.clientId).sort();
-    expect(ids).toEqual(["client-other", "client-self"]);
+    expect(ids).toEqual(["client-self"]);
   });
 
-  test("the synthetic actor header is what the filter keys on", () => {
-    // The regression's exact mechanism: the sanitizer must fill the header
-    // the handler reads. Assert it directly so a sanitizer regression cannot
-    // hide behind a coincidentally-empty hub.
-    fakeLocalPrincipalId = "guardian-local";
-    const args = injectLocalActorHeader({ headers: {} });
-    expect(args.headers?.["x-cadet-actor-principal-id"]).toBe("guardian-local");
-
-    fakeLocalPrincipalId = undefined;
-    const unbound = injectLocalActorHeader({ headers: {} });
-    expect(unbound.headers?.["x-cadet-actor-principal-id"]).toBeUndefined();
+  test("gateway-proxied requests use their actor and fail closed without one", async () => {
+    registerClient({ clientId: "local", actorPrincipalId: "guardian-local" });
+    registerClient({ clientId: "remote", actorPrincipalId: "remote-actor" });
+    const headers = { "x-cadet-proxy-server": "ipc" };
+    expect((await listClients(headers)).clients).toEqual([]);
+    expect(
+      (
+        await listClients({
+          ...headers,
+          "x-cadet-actor-principal-id": "remote-actor",
+        })
+      ).clients.map((client) => client.clientId),
+    ).toEqual(["remote"]);
   });
 });
