@@ -29,7 +29,6 @@ export function checkAuthRateLimit(
   authRateLimiter: AuthRateLimiter,
   clientIp: string,
 ): Response | null {
-  if (!isRateLimitedRoute(url)) return null;
   if (isLoopbackAddress(clientIp)) {
     authRateLimiter.clearIp(clientIp);
     return null;
@@ -44,20 +43,4 @@ export function checkAuthRateLimit(
   }
 
   return null;
-}
-
-/**
- * Routes subject to the auth-failure rate limiter: authenticated endpoints
- * and unauthenticated endpoints that forward to the runtime (OAuth callback
- * is publicly reachable and forwards every valid-looking request).
- *
- * Excluded: Twilio webhook/relay paths which use their own authentication
- * mechanisms (Twilio signature validation, etc.).
- */
-function isRateLimitedRoute(url: URL): boolean {
-  return (
-    url.pathname === "/integrations/status" ||
-    url.pathname === "/webhooks/oauth/callback" ||
-    url.pathname.startsWith("/v1/")
-  );
 }
