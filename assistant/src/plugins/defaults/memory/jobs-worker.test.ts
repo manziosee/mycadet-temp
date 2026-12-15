@@ -1,3 +1,31 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
+
+import { eq } from "drizzle-orm";
+
+import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
+import { setConfig } from "../../../__tests__/helpers/set-config.js";
+import { _resetQdrantBreaker } from "../../../persistence/embeddings/qdrant-circuit-breaker.js";
+import { enqueueMemoryJob } from "../../../persistence/jobs-store.js";
+
 /**
  * Tests for v1/v2 mutual exclusion in `maybeEnqueueGraphMaintenanceJobs`.
  *
@@ -19,29 +47,6 @@
  * Tests use a temp workspace pinned via `CADET_WORKSPACE_DIR` so the DB
  * lives under `tmpdir()` and `~/.cadet/` is never touched.
  */
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-} from "bun:test";
-import { mock } from "bun:test";
-
-import { eq } from "drizzle-orm";
-
-import { jsonObjectSchema } from "../../../__tests__/helpers/json-object-schema.js";
 
 // Workspace pin must precede the `db` import below — the DB singleton
 // resolves its path at first call, so we need the env var set before
@@ -77,40 +82,6 @@ const { maybeEnqueueGraphMaintenanceJobs, consolidationFailureBackoffMs } =
 const { CONSOLIDATION_FAILURE_CHECKPOINT_KEY } =
   await import("./substrate/consolidation-job.js");
 const CONSOLIDATE_CHECKPOINT_KEY = "memory_v2_consolidate_last_run";
-
-const realJobsStore = await import("../../../persistence/jobs-store.js");
-const realProcessMessage = await import("../../../daemon/process-message.js");
-const realTitleService =
-  await import("../../../persistence/conversation-title-service.js");
-const realDbMaintenance =
-  await import("../../../persistence/db-maintenance.js");
-const realCleanupState =
-  await import("../../../persistence/cleanup-schedule-state.js");
-const realDiskGate =
-  await import("../../../daemon/disk-pressure-background-gate.js");
-const realPreFirstGate =
-  await import("../../../runtime/pre-first-message-gate.js");
-let workersMocked = false;
-let diskPressureSimulated = false;
-
-function gatedMockModule<M extends Record<string, unknown>>(
-  specifier: string,
-  real: M,
-  overrides: Record<string, unknown>,
-) {
-  mock.module(
-    specifier,
-    () =>
-      new Proxy(real, {
-        get(_target, prop: string) {
-          if (workersMocked && prop in overrides) {
-            return overrides[prop];
-          }
-          return real[prop];
-        },
-      }),
-  );
-}
 
 function buildConfig(overrides: {
   memoryEnabled?: boolean;
@@ -865,48 +836,52 @@ describe("maybeEnqueueGraphMaintenanceJobs — min buffer lines noop", () => {
   });
 });
 
-// Default the warm-pool gate to OPEN — these tests probe background-job
-// disk-pressure behavior, not the pre-first-message guard.
-
-const mockProcessMessage = mock(() => Promise.resolve({ messageId: "msg-1" }));
-
-const createdConversations: Array<{ conversationType: string }> = [];
-
-const mockFailStalledJobs = mock(() => 0);
-const mockClaimMemoryJobs = mock(() => []);
-
-const mockMaybeRunDbMaintenance = mock(() => {});
-const mockMaybeRunPassiveWalCheckpoint = mock(() => {});
-
-const { runMemoryJobsOnce } = await import("./jobs-worker.js");
+const { registerJobHandler, runMemoryJobsOnce } =
+  await import("./jobs-worker.js");
 const { WorkspaceHeartbeatService } =
   await import("../../../workspace/heartbeat-service.js");
 
+const jobsStore = await import("../../../persistence/jobs-store.js");
+const maintenance = await import("../../../persistence/db-maintenance.js");
+const diskGuard = await import("../../../daemon/disk-pressure-guard.js");
+const firstMessage = await import("../../../runtime/pre-first-message-gate.js");
+
 describe("background workers disk pressure gate", () => {
   beforeEach(() => {
-    workersMocked = true;
-    diskPressureSimulated = true;
-    mockProcessMessage.mockClear();
-    createdConversations.length = 0;
-    mockFailStalledJobs.mockClear();
-    mockClaimMemoryJobs.mockClear();
-    mockMaybeRunDbMaintenance.mockClear();
-    mockMaybeRunPassiveWalCheckpoint.mockClear();
+    spyOn(firstMessage, "hasReceivedUserMessage").mockReturnValue(true);
+    const status = diskGuard.getDiskPressureStatus();
+    spyOn(diskGuard, "getDiskPressureStatus").mockReturnValue({
+      ...status,
+      enabled: true,
+      state: "critical",
+      locked: true,
+      acknowledged: true,
+      overrideActive: false,
+      effectivelyLocked: true,
+      lockId: "disk-pressure-test",
+      usagePercent: 98,
+      thresholdPercent: 95,
+      blockedCapabilities: ["agent-turns", "background-work", "remote-ingress"],
+    });
   });
 
   afterEach(() => {
-    workersMocked = false;
-    diskPressureSimulated = false;
+    mock.restore();
   });
 
   test("memory jobs worker skips before claiming or maintenance writes", async () => {
+    const stalled = spyOn(jobsStore, "failStalledJobs");
+    const claim = spyOn(jobsStore, "claimMemoryJobs");
+    const maintain = spyOn(maintenance, "maybeRunDbMaintenance");
+    const checkpoint = spyOn(maintenance, "maybeRunPassiveWalCheckpoint");
+
     const processed = await runMemoryJobsOnce({ enableScheduledCleanup: true });
 
     expect(processed).toBe(0);
-    expect(mockFailStalledJobs).not.toHaveBeenCalled();
-    expect(mockClaimMemoryJobs).not.toHaveBeenCalled();
-    expect(mockMaybeRunDbMaintenance).not.toHaveBeenCalled();
-    expect(mockMaybeRunPassiveWalCheckpoint).not.toHaveBeenCalled();
+    expect(stalled).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(maintain).not.toHaveBeenCalled();
+    expect(checkpoint).not.toHaveBeenCalled();
   });
 
   test("workspace heartbeat skips auto-commit checks while locked", async () => {
@@ -920,120 +895,119 @@ describe("background workers disk pressure gate", () => {
   });
 });
 
-mock.module("../../../runtime/pre-first-message-gate.js", () => ({
-  ...realPreFirstGate,
-  hasReceivedUserMessage: () => true,
-  _resetPreFirstMessageGateCacheForTests: () => {},
-}));
-mock.module("../../../daemon/disk-pressure-background-gate.js", () => ({
-  ...realDiskGate,
-  checkDiskPressureBackgroundGate: () =>
-    diskPressureSimulated
-      ? ({
-          action: "skip",
-          reason: "disk_pressure",
-          blockedCapability: "background-work",
-          status: {
-            enabled: true,
-            state: "critical",
-            locked: true,
-            acknowledged: true,
-            overrideActive: false,
-            effectivelyLocked: true,
-            lockId: "disk-pressure-test",
-            usagePercent: 98,
-            thresholdPercent: 95,
-            path: "/",
-            lastCheckedAt: "2026-05-05T00:00:00.000Z",
-            blockedCapabilities: [
-              "agent-turns",
-              "background-work",
-              "remote-ingress",
-            ],
-            error: null,
-          },
-        } as const)
-      : realDiskGate.checkDiskPressureBackgroundGate(),
-  diskPressureBackgroundSkipLogFields: (
-    decision: Parameters<
-      typeof realDiskGate.diskPressureBackgroundSkipLogFields
-    >[0],
-  ) =>
-    diskPressureSimulated
-      ? ({
-          reason: "disk_pressure",
-          thresholdPercent: 95,
-          usagePercent: 98,
-          blockedCapability: "background-work",
-          lockId: "disk-pressure-test",
-          path: "/",
-        } as const)
-      : realDiskGate.diskPressureBackgroundSkipLogFields(decision),
-  shouldLogDiskPressureBackgroundSkip: (key: string, nowMs?: number) =>
-    diskPressureSimulated
-      ? true
-      : realDiskGate.shouldLogDiskPressureBackgroundSkip(
-          key,
-          nowMs ?? Date.now(),
-        ),
-}));
-gatedMockModule("../../../daemon/process-message.js", realProcessMessage, {
-  processMessage: mockProcessMessage,
-  processMessageInBackground: mock(() =>
-    Promise.resolve({ messageId: "msg-bg" }),
-  ),
-  resolveTurnChannel: () => "cadet",
-  resolveTurnInterface: () => "cadet",
+type CompletionRecord = {
+  type: string;
+  conversationId: string;
+  completedAt: number;
+};
+const completions: CompletionRecord[] = [];
+
+// Slow-lane handler: blocks for SLOW_DELAY_MS. The test asserts every fast
+// job completes before any slow job — a single 200ms window is plenty.
+const SLOW_DELAY_MS = 200;
+
+describe("memory jobs worker lane scheduling", () => {
+  beforeAll(() => {
+    setConfig("memory", {
+      v2: { enabled: false },
+      jobs: {
+        slowLlmConcurrency: 1,
+        fastConcurrency: 5,
+        embedConcurrency: 1,
+        workerConcurrency: 2,
+      },
+    });
+    registerJobHandler("graph_consolidate", async (job) => {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_DELAY_MS));
+      completions.push({
+        type: "graph_consolidate",
+        conversationId:
+          typeof job.payload.scopeId === "string" ? job.payload.scopeId : "",
+        completedAt: Date.now(),
+      });
+      return 0;
+    });
+    // Fake handlers for the types this test instruments — the registry is the
+    // injection seam, so no `mock.module` of the handler modules.
+    registerJobHandler("memory_v2_activation_recompute", async (job) => {
+      completions.push({
+        type: "memory_v2_activation_recompute",
+        conversationId:
+          typeof job.payload.scopeId === "string" ? job.payload.scopeId : "",
+        completedAt: Date.now(),
+      });
+      return 0;
+    });
+    registerJobHandler("memory_v2_migrate", async () => {});
+    registerJobHandler("memory_v2_reembed", async () => {});
+  });
+
+  beforeEach(() => {
+    completions.length = 0;
+    _resetQdrantBreaker();
+  });
+
+  test("fast lane completes before slow lane releases its slot", async () => {
+    // 5 slow `graph_consolidate` jobs across distinct scopes (so they would
+    // serialize behind a single shared pool) plus 5 fast
+    // `memory_v2_activation_recompute` jobs across distinct scopes.
+    for (let i = 0; i < 5; i++) {
+      enqueueMemoryJob("graph_consolidate", { scopeId: `slow-${i}` });
+    }
+    for (let i = 0; i < 5; i++) {
+      enqueueMemoryJob("memory_v2_activation_recompute", {
+        scopeId: `fast-${i}`,
+      });
+    }
+
+    await runMemoryJobsOnce();
+
+    const fastDone = completions.filter(
+      (c) => c.type === "memory_v2_activation_recompute",
+    );
+    const slowDone = completions.filter((c) => c.type === "graph_consolidate");
+
+    // Slow lane is capped at 1 in this test, so only 1 slow job ran in this
+    // tick. Fast lane has cap 2, but with 5 fast jobs it runs all 5 because
+    // each handler resolves on the next microtask.
+    expect(fastDone).toHaveLength(5);
+    expect(slowDone).toHaveLength(1);
+
+    // Head-of-line guarantee: every fast completion timestamp must precede
+    // the (single) slow completion timestamp. Under the old shared pool with
+    // workerConcurrency=2 and 1 slow slot occupied, this still held only if
+    // a fast slot freed up first — but with 2 slow jobs in flight (the old
+    // claim path would have claimed multiple slow jobs into the shared pool)
+    // both slots would be pinned for SLOW_DELAY_MS and fast work would queue
+    // behind. With the lane scheduler, fast work has its own pool.
+    const earliestSlow = Math.min(...slowDone.map((c) => c.completedAt));
+    for (const fast of fastDone) {
+      expect(fast.completedAt).toBeLessThan(earliestSlow);
+    }
+
+    // Sanity: exactly 1 of the 5 enqueued slow jobs reached `completed` (the
+    // slow lane's per-tick budget). The other 4 are still pending and will be
+    // picked up on subsequent ticks. (FIFO ordering inside the slow lane is
+    // covered separately in jobs-store-qdrant-breaker.test.ts.)
+    //
+    // Note: a sixth `graph_consolidate` row may also appear here — the
+    // `maybeEnqueueGraphMaintenanceJobs` tail of `runMemoryJobsOnce` enqueues
+    // its own maintenance job whose checkpoint is missing in this fresh DB.
+    // That row is irrelevant; we only care about the completed-vs-pending
+    // counts of jobs we explicitly seeded.
+    const completedSlow = countSlowByStatus("completed");
+    expect(completedSlow).toBe(1);
+  });
 });
-gatedMockModule(
-  "../../../persistence/conversation-title-service.js",
-  realTitleService,
-  {
-    GENERATING_TITLE: "Generating title...",
-    AUTO_TITLE_DETERMINISTIC: 2,
-    deriveDeterministicTitle: (context: { systemHint?: string }) =>
-      context.systemHint ?? "Untitled Conversation",
-    isReplaceableTitle: () => true,
-    queueGenerateConversationTitle: () => {},
-    queueRegenerateConversationTitle: () => {},
-  },
-);
-gatedMockModule("../../../persistence/jobs-store.js", realJobsStore, {
-  claimMemoryJobs: mockClaimMemoryJobs,
-  completeMemoryJob: mock(() => {}),
-  deferMemoryJob: mock(() => "deferred"),
-  EMBED_JOB_TYPES: [],
-  enqueueMemoryJob: mock(() => "job-1"),
-  enqueuePruneOldConversationsJob: mock(() => "job-prune-conv"),
-  enqueuePruneOldLlmRequestLogsJob: mock(() => "job-prune-llm"),
-  enqueuePruneOldToolInvocationsJob: mock(() => "job-prune-tool"),
-  failMemoryJob: mock(() => {}),
-  failStalledJobs: mockFailStalledJobs,
-  getMemoryJobCounts: mock(() => ({})),
-  hasActiveJobOfType: mock(() => false),
-  hasPendingJobOfType: mock(() => false),
-  isMemoryEnabled: () => true,
-  MEMORY_V2_CONSOLIDATION_JOB_TRIGGERS: {
-    automatic: "automatic",
-    manual: "manual",
-  },
-  MESSAGE_LEXICAL_JOB_TYPES: [],
-  rescheduleMemoryJob: mock(() => {}),
-  resetRunningJobsToPending: mock(() => 0),
-  upsertEmbedGraphNodeJob: mock(() => "job-embed-node"),
-  SLOW_LLM_JOB_TYPES: [],
-  upsertDebouncedJob: mock(() => "job-debounced"),
-  upsertMemoryRetrospectiveJob: mock(() => "job-memory-retrospective"),
-});
-gatedMockModule("../../../persistence/db-maintenance.js", realDbMaintenance, {
-  maybeRunDbMaintenance: mockMaybeRunDbMaintenance,
-  maybeRunPassiveWalCheckpoint: mockMaybeRunPassiveWalCheckpoint,
-});
-gatedMockModule(
-  "../../../persistence/cleanup-schedule-state.js",
-  realCleanupState,
-  {
-    getLastScheduledCleanupEnqueueMs: () => 0,
-    markScheduledCleanupEnqueued: mock(() => {}),
-  },
-);
+
+function countSlowByStatus(
+  status: "pending" | "running" | "completed",
+): number {
+  const db = getMemoryDb()!;
+  return db
+    .select()
+    .from(memoryJobs)
+    .where(eq(memoryJobs.type, "graph_consolidate"))
+    .all()
+    .filter((row) => row.status === status).length;
+}
