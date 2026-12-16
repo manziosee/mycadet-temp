@@ -173,14 +173,19 @@ function readPid(): number | null {
   }
 }
 
-export function writePid(pid: number): void {
+export function startPidFile(): () => void {
+  writePid(process.pid);
+  return () => cleanupPidFileIfOwner(process.pid);
+}
+
+function writePid(pid: number): void {
   if (getIsContainerized()) {
     return;
   } // Docker manages process lifecycle
   writeFileSync(getPidPath(), String(pid));
 }
 
-export function cleanupPidFile(): void {
+function cleanupPidFile(): void {
   if (getIsContainerized()) {
     return;
   } // Docker manages process lifecycle

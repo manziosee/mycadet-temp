@@ -2,7 +2,6 @@ import { type StopTask } from "@mycadet/shared/lifecycle";
 
 import { disposeAcpSessionManager } from "../acp/index.js";
 import { stopCes } from "../credential-execution/ces-runtime.js";
-import { stopCliIpcServer } from "../ipc/assistant-server.js";
 import { stopMcpServerManager } from "../mcp/manager.js";
 import { stopMonitoring } from "../monitoring/control.js";
 import {
@@ -23,83 +22,40 @@ import { getLogger } from "../util/logger.js";
 import { APP_VERSION } from "../version.js";
 import { getEnrichmentService } from "../workspace/commit-message-enrichment-service.js";
 import { commitAllPendingWorkspaceChanges } from "../workspace/heartbeat-service.js";
-import { stopConfigWatcher } from "./config-watcher.js";
-import { stopConversationEvictor } from "./conversation-evictor.js";
 import { stopConversations } from "./conversation-store.js";
-import { cleanupPidFile, cleanupPidFileIfOwner } from "./daemon-control.js";
+import { cleanupPidFileIfOwner } from "./daemon-control.js";
 import { isStartupComplete } from "./daemon-readiness.js";
 import { stopDiskPressureGuardForLifecycle } from "./disk-pressure-guard-lifecycle.js";
 import { stopEventLoopWatchdog } from "./event-loop-watchdog.js";
 import { stopOrphanReaper } from "./orphan-reaper.js";
 import { stopResourcePressureGuardForLifecycle } from "./resource-pressure-guard-lifecycle.js";
+import { drainStopTasks } from "./stop-tasks.js";
 
 const log = getLogger("lifecycle");
 
-// The daemon's started task stops, appended live as lifecycle.ts starts each
-// task — by reference, so a signal mid-startup drains exactly what started.
 let shutdownTasks: StopTask[] = [];
 
-/**
- * Stop the daemon's background services and remove the PID file. Invoked on
- * both the graceful-shutdown and force-exit-timeout paths so the process never
- * leaves a stale PID file or orphaned timers behind.
- */
-function stopBackgroundServicesAndCleanupPidFile(): void {
+export function stopBackgroundServices(): void {
   stopDiskPressureGuardForLifecycle();
   stopResourcePressureGuardForLifecycle();
   stopOrphanReaper();
   stopEventLoopWatchdog();
-  cleanupPidFile();
 }
 
 let shuttingDown = false;
+let forcingExit = false;
+
+function reportStopError(err: unknown): void {
+  exitCode = 1;
+  log.error({ err }, "Shutdown task failed");
+}
 
 // Shared so a fatal error (unhandledRejection / uncaughtException) arriving
 // mid-drain can upgrade the exit code of an already-running graceful shutdown
 // from 0 to 1, ensuring supervisors and CI still see the failure.
 let exitCode = 0;
 
-async function shutdown(): Promise<void> {
-  if (shuttingDown) {
-    return;
-  }
-  shuttingDown = true;
-
-  // Force exit if graceful shutdown takes too long.
-  // Set this BEFORE awaiting heartbeat stop so it covers all
-  // potentially-blocking async shutdown work.
-  //
-  // 30s budget: 15s reserved for Meet session teardown
-  // (`MeetSessionManager.shutdownAll`), up to
-  // `EMBEDDING_SHUTDOWN_BUDGET_MS` for reaping the embedding worker
-  // subprocesses, plus ~5s for the remaining daemon work (workspace commits,
-  // server drain, enrichment, telemetry, mcp, qdrant, sqlite checkpoint).
-  // Without a live Meet session the rest of the shutdown routinely completes
-  // in under a second, so this only changes behavior for the stuck-shutdown
-  // path. Forcing the exit before the embedding reap finishes would orphan the
-  // worker this shutdown exists to collect.
-  const forceTimer = setTimeout(() => {
-    log.warn("Graceful shutdown timed out, forcing exit");
-    // A stuck shutdown may never reach the graceful WAL checkpoint below —
-    // fold the WAL from a detached subprocess that survives this exit, so
-    // the next boot opens a small WAL instead of paying a multi-minute
-    // recovery. Skipped when the DB was never opened: there is nothing to
-    // fold, and sqlite3 would create an empty DB file.
-    if (isDbOpen() && !spawnDetachedWalCheckpoint()) {
-      log.warn(
-        "No sqlite3 CLI on host — WAL left at high-water mark on force-exit",
-      );
-    }
-    stopBackgroundServicesAndCleanupPidFile();
-    process.exit(1);
-  }, 30_000);
-  forceTimer.unref();
-
-  // Drain the tasks' stop methods as a stack — first in, last out.
-  for (const stopTask of [...shutdownTasks].reverse()) {
-    await stopTask();
-  }
-
+export async function prepareConversationShutdown(): Promise<void> {
   // Fire plugin / user / workspace / skill `shutdown` hooks through the unified
   // hook pipeline — the same dispatch path every other lifecycle hook uses —
   // before stopping the server so any teardown work still has live transports.
@@ -126,9 +82,51 @@ async function shutdown(): Promise<void> {
   // Abort all running subagents and tear down conversation-related state.
   getSubagentManager().disposeAll();
   disposeAcpSessionManager();
-  stopConversationEvictor();
-  stopConfigWatcher();
-  stopCliIpcServer();
+}
+
+async function shutdown(): Promise<void> {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+
+  // Force exit if graceful shutdown takes too long.
+  // Set this BEFORE awaiting heartbeat stop so it covers all
+  // potentially-blocking async shutdown work.
+  //
+  // 30s budget: 15s reserved for Meet session teardown
+  // (`MeetSessionManager.shutdownAll`), up to
+  // `EMBEDDING_SHUTDOWN_BUDGET_MS` for reaping the embedding worker
+  // subprocesses, plus ~5s for the remaining daemon work (workspace commits,
+  // server drain, enrichment, telemetry, mcp, qdrant, sqlite checkpoint).
+  // Without a live Meet session the rest of the shutdown routinely completes
+  // in under a second, so this only changes behavior for the stuck-shutdown
+  // path. Forcing the exit before the embedding reap finishes would orphan the
+  // worker this shutdown exists to collect.
+  // Keep the timer referenced even if a pending stop owns no active handles.
+  const forceTimer = setTimeout(() => {
+    log.warn("Graceful shutdown timed out, forcing exit");
+    forcingExit = true;
+    // A stuck shutdown may never reach the graceful WAL checkpoint below —
+    // fold the WAL from a detached subprocess that survives this exit, so
+    // the next boot opens a small WAL instead of paying a multi-minute
+    // recovery. Skipped when the DB was never opened: there is nothing to
+    // fold, and sqlite3 would create an empty DB file.
+    if (isDbOpen() && !spawnDetachedWalCheckpoint()) {
+      log.warn(
+        "No sqlite3 CLI on host — WAL left at high-water mark on force-exit",
+      );
+    }
+    void drainStopTasks(shutdownTasks, "forced", reportStopError);
+    process.exit(1);
+  }, 30_000);
+
+  await drainStopTasks(shutdownTasks, "graceful", reportStopError);
+  clearTimeout(forceTimer);
+  process.exit(exitCode);
+}
+
+export async function stopRemainingServices(): Promise<void> {
   stopConversations();
   await stopCes();
 
@@ -181,6 +179,14 @@ async function shutdown(): Promise<void> {
   }
 
   await stopQdrantManager();
+}
+
+export async function stopDatabase(): Promise<void> {
+  // The timeout already requested a detached checkpoint. Never start a
+  // competing checkpoint or block forced exit on a synchronous SQLite call.
+  if (forcingExit) {
+    return;
+  }
 
   // Optimize query planner statistics before closing so they persist for
   // the next session. Checkpoint WAL and close SQLite so no writes are
@@ -231,10 +237,6 @@ async function shutdown(): Promise<void> {
       log.warn({ err }, "Database close failed (non-fatal)");
     }
   }
-
-  clearTimeout(forceTimer);
-  stopBackgroundServicesAndCleanupPidFile();
-  process.exit(exitCode);
 }
 
 /**
@@ -246,7 +248,7 @@ async function shutdown(): Promise<void> {
  * the PID file when this process wrote it — ownership-checked so a duplicate
  * daemon exiting early never deletes the live daemon's PID file.
  */
-function exitDuringStartup(code: number): void {
+export function exitDuringStartup(code: number): void {
   if (isDbOpen()) {
     spawnDetachedWalCheckpoint();
   }

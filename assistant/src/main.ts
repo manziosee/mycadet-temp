@@ -17,7 +17,7 @@ import { seedInferenceProfiles } from "./config/seed-inference-profiles.js";
 import { initializeCesClient } from "./credential-execution/ces-runtime.js";
 import { startConfigWatcher } from "./daemon/config-watcher.js";
 import { startConversationEvictor } from "./daemon/conversation-evictor.js";
-import { writePid } from "./daemon/daemon-control.js";
+import { startPidFile } from "./daemon/daemon-control.js";
 import {
   setDbMigrating,
   setDbMigrationFailed,
@@ -32,7 +32,14 @@ import { startResumeConversations } from "./daemon/interrupted-turn-reconciler.j
 import { startOrphanReaper } from "./daemon/orphan-reaper.js";
 import { runProfilerSweep } from "./daemon/profiler-run-store.js";
 import { startResourcePressureGuardForLifecycle } from "./daemon/resource-pressure-guard-lifecycle.js";
-import { installShutdownHandlers } from "./daemon/shutdown-handlers.js";
+import {
+  exitDuringStartup,
+  installShutdownHandlers,
+  prepareConversationShutdown,
+  stopBackgroundServices,
+  stopDatabase,
+  stopRemainingServices,
+} from "./daemon/shutdown-handlers.js";
 import { emitError } from "./daemon/startup-error.js";
 import { startHeartbeatService } from "./heartbeat/heartbeat-service.js";
 import { backfillRelationshipStateIfMissing } from "./home/relationship-state-writer.js";
@@ -507,23 +514,19 @@ async function main(): Promise<void> {
   syncWorkspaceIdentityToPlatform();
   syncAvatarToCloud();
 
-  // Start the idle/LRU/memory-pressure sweep over the in-memory conversation
-  // pool.
-  startConversationEvictor();
-
-  // Watch workspace files (config, prompts, skills, sounds, avatar) and react
-  // to changes: evict conversations so the next turn rebuilds against the new
-  // config, and broadcast the relevant resource-changed events to clients.
-  startConfigWatcher();
-
-  // Start the CLI IPC server. Throws on EADDRINUSE to abort startup when another
-  // daemon already holds the socket, so this process never runs background jobs
-  // against the shared database as an unmanageable duplicate.
-  await startCliIpcServer();
-
-  writePid(process.pid);
-
+  // Claim the socket before publishing our PID. Register its stop after the
+  // services it uses so IPC closes before those services start draining.
+  const stopCliIpcServer = await startCliIpcServer();
   const tasks: Task[] = [
+    startPidFile,
+    () => stopBackgroundServices,
+    () => stopDatabase,
+    () => stopRemainingServices,
+    () => stopCliIpcServer,
+    startConfigWatcher,
+    startConversationEvictor,
+    // Keep the services above available to shutdown hooks.
+    () => prepareConversationShutdown,
     startDiskPressureGuardForLifecycle,
     startResourcePressureGuardForLifecycle,
     startOrphanReaper,
@@ -536,18 +539,17 @@ async function main(): Promise<void> {
     startRouteHost,
     startHeartbeatService,
     startResumeConversations,
-    startEmbeddingRuntimeManager,
     startMonitoring,
     startWatcherEngine,
+    // A cold embedding runtime download can take minutes.
+    startEmbeddingRuntimeManager,
   ];
-  await Promise.all(
-    tasks.map(async (task) => {
-      const stop = await task();
-      if (stop) {
-        shutdownTasks.push(stop);
-      }
-    }),
-  );
+  for (const task of tasks) {
+    const stop = await task();
+    if (stop) {
+      shutdownTasks.push(stop);
+    }
+  }
 
   setStartupComplete();
 
@@ -564,5 +566,5 @@ main().catch((err) => {
     console.error(err);
   }
   emitError(err);
-  process.exit(1);
+  exitDuringStartup(1);
 });
